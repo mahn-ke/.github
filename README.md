@@ -104,6 +104,18 @@ updates are unchanged; disabling redundant updates is a separate decision.
 1. Place `.tf` files in `/infrastructure/` for resource to deploy before `docker compose up` gets called
 2. Place `.tf` files in `/service/` for resource to deploy after `docker compose up` gets called
 
+`/infrastructure/` may keep its state in several Terraform workspaces. If the repository has
+`tools/terraform-workspaces.mjs`, the `infrastructure-workspaces` job runs `node tools/terraform-workspaces.mjs list`,
+which writes a JSON array of workspaces to plan (`workspaces`) to `$GITHUB_OUTPUT`; without it only the
+default workspace is planned. `infrastructure-plan` plans each workspace in parallel (after
+`node tools/terraform-workspaces.mjs guard <workspace>`, if present), `infrastructure-terraform-plan`
+combines their results into the required check and one plan image, and `infrastructure-terraform-apply`
+applies each changed workspace after one production approval. mahn-ke/repos uses this to keep one
+workspace per service.
+
+A failed plan is retried only for connection errors (state server or API). Configuration errors and
+exhausted API rate limits fail at once instead of spending another refresh.
+
 ## `.github/workflows/template-backup.yml`
 
 Backups all docker volumes using [Restic](https://restic.net/).

@@ -142,17 +142,64 @@ jobs:
             echo "Database '$db' created."
           done
 
-  infrastructure-terraform-plan:
-    concurrency:
-      group: ${{ github.repository }}-infrastructure-state
-      cancel-in-progress: false
-    needs: prepare-postgres
+  # A repository may split its infrastructure state into workspaces (mahn-ke/repos: one per service).
+  # tools/terraform-workspaces.mjs in that repository picks the workspaces a change has to plan;
+  # every other repository plans its default workspace only.
+  infrastructure-workspaces:
     runs-on: ubuntu-latest
+    outputs:
+      workspaces: ${{ steps.workspaces.outputs.workspaces }}
+      generated_config_workspace: ${{ steps.workspaces.outputs.generated_config_workspace }}
+      HAS_DOCKER_COMPOSE: ${{ steps.check-docker-compose.outputs.HAS_DOCKER_COMPOSE }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Terraform
+        if: hashFiles('tools/terraform-workspaces.mjs') != ''
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_wrapper: false
+
+      - name: Choose Terraform workspaces to plan
+        id: workspaces
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -f tools/terraform-workspaces.mjs ]; then
+            node tools/terraform-workspaces.mjs list
+          else
+            echo 'workspaces=["default"]' >> "$GITHUB_OUTPUT"
+            echo 'generated_config_workspace=default' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check for docker-compose.yml
+        id: check-docker-compose
+        run: |
+          if [ ! -f "docker-compose.yml" ]; then
+            echo "HAS_DOCKER_COMPOSE=false" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+          echo "HAS_DOCKER_COMPOSE=true" >> $GITHUB_OUTPUT
+
+  infrastructure-plan:
+    name: infrastructure-plan (${{ matrix.workspace }})
+    concurrency:
+      # The default workspace keeps the group it had before workspaces existed
+      group: ${{ github.repository }}-infrastructure-state${{ matrix.workspace != 'default' && format('-{0}', matrix.workspace) || '' }}
+      cancel-in-progress: false
+    needs: [prepare-postgres, infrastructure-workspaces]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      # Each workspace's plan opens its own connection to the state server
+      max-parallel: 8
+      matrix:
+        workspace: ${{ fromJSON(needs.infrastructure-workspaces.outputs.workspaces) }}
     env:
       PGDATABASE: ${{ needs.prepare-postgres.outputs.DATABASE_NAME }}-infrastructure
-    outputs:
-      exitcode: ${{ steps.plan.outputs.exitcode }}
-      HAS_DOCKER_COMPOSE: ${{ steps.check-docker-compose.outputs.HAS_DOCKER_COMPOSE }}
+      WORKSPACE: ${{ matrix.workspace }}
+      GENERATED_CONFIG: ${{ github.repository == 'mahn-ke/repos' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && matrix.workspace == needs.infrastructure-workspaces.outputs.generated_config_workspace }}
     steps:
       - name: Expose GitHub environment as shell variables
         env:
@@ -175,7 +222,7 @@ jobs:
       - run: terraform version
 
       - name: Prepare protected generated configuration branch
-        if: github.repository == 'mahn-ke/repos' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && hashFiles('tools/generated-config-delivery.mjs') != ''
+        if: env.GENERATED_CONFIG == 'true' && hashFiles('tools/generated-config-delivery.mjs') != ''
         run: node tools/generated-config-delivery.mjs prepare
         env:
           GH_TOKEN: ${{ secrets.TF_VAR_GITHUB_PAT }}
@@ -190,8 +237,17 @@ jobs:
           exit 1
         working-directory: infrastructure
 
+      # Before the workspace is created: a service whose state is still elsewhere must not get an empty one
+      - name: Check that the workspace's state is in place
+        if: hashFiles('tools/terraform-workspaces.mjs') != ''
+        run: node tools/terraform-workspaces.mjs guard "$WORKSPACE"
+
+      - name: Select workspace
+        run: terraform workspace select -or-create=true "$WORKSPACE"
+        working-directory: infrastructure
+
       - name: Check protected generated-file state adoption
-        if: github.repository == 'mahn-ke/repos' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && hashFiles('tools/generated-config-delivery.mjs') != ''
+        if: env.GENERATED_CONFIG == 'true' && hashFiles('tools/generated-config-delivery.mjs') != ''
         run: node tools/generated-config-delivery.mjs assert-state
 
       - name: exit if terraform fmt is not clean
@@ -202,22 +258,30 @@ jobs:
           fi
         working-directory: infrastructure
 
-
       - name: terraform plan
         id: plan
         continue-on-error: true
-        run: | 
+        run: |
           set +e
-          # Exit code 1 includes transient backend/provider connection errors; 0 and 2 are final
+          log="$RUNNER_TEMP/terraform-plan.log"
+          trap 'rm -f "$log"' EXIT
           for attempt in 1 2 3; do
-            terraform plan -input=false -lock-timeout=5m --out=tfplan --detailed-exitcode
-            plan_exit=$?
+            terraform plan -input=false -lock-timeout=5m --out=tfplan --detailed-exitcode 2>&1 | tee "$log"
+            plan_exit=${PIPESTATUS[0]}
             [ "$plan_exit" -ne 1 ] || [ "$attempt" -eq 3 ] && break
-            echo "::warning::terraform plan failed (attempt $attempt); retrying"
+            # Retry only what a later attempt can fix: a dropped connection to the state server or an
+            # API. A configuration error or an exhausted rate limit fails the same way again and
+            # would only spend another full refresh of API calls.
+            if grep -qiE 'rate limit' "$log" || ! grep -qiE "$TRANSIENT_ERRORS" "$log"; then
+              break
+            fi
+            echo "::warning::terraform plan failed on a connection error (attempt $attempt); retrying"
             sleep $((attempt * 30))
           done
           echo "exitcode=$plan_exit" >> "$GITHUB_OUTPUT"
           exit "$plan_exit"
+        env:
+          TRANSIENT_ERRORS: 'connection reset|connection refused|broken pipe|i/o timeout|unexpected EOF|TLS handshake timeout|server closed the connection|no such host|context deadline exceeded|50[234] (Bad Gateway|Service Unavailable|Gateway Timeout)'
         working-directory: infrastructure
 
       - name: Check if Terraform apply is required
@@ -231,19 +295,26 @@ jobs:
           esac
         working-directory: infrastructure
 
-      - name: No Terraform changes
-        if: steps.plan.outputs.exitcode == '0'
-        run: echo No changes
-
       - name: Publish unchanged staged configuration PR
-        if: github.repository == 'mahn-ke/repos' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.plan.outputs.exitcode == '0' && hashFiles('tools/generated-config-delivery.mjs') != ''
+        if: env.GENERATED_CONFIG == 'true' && steps.plan.outputs.exitcode == '0' && hashFiles('tools/generated-config-delivery.mjs') != ''
         run: node tools/generated-config-delivery.mjs publish
         env:
           GH_TOKEN: ${{ secrets.TF_VAR_GITHUB_PAT }}
 
-      - name: Terraform changes detected
-        if: steps.plan.outputs.exitcode == '2'
-        run: echo Changed plan requires production approval
+      - name: Record plan result
+        env:
+          PLAN_EXIT: ${{ steps.plan.outputs.exitcode }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/plan-result"
+          jq -n --arg workspace "$WORKSPACE" --argjson exitcode "$PLAN_EXIT" '{workspace: $workspace, exitcode: $exitcode}' \
+            > "$RUNNER_TEMP/plan-result/$WORKSPACE.json"
+
+      - name: Upload plan result
+        uses: actions/upload-artifact@v7
+        with:
+          name: plan-result-infrastructure-${{ matrix.workspace }}
+          path: ${{ runner.temp }}/plan-result/${{ matrix.workspace }}.json
+          retention-days: 7
 
       - name: Checkout trusted plan reporting tools
         if: steps.plan.outputs.exitcode == '2'
@@ -254,20 +325,109 @@ jobs:
           path: policy-tools
           persist-credentials: false
 
-      - name: Render infrastructure plan image
+      # Values and instance keys are removed; infrastructure-terraform-plan renders one image of all workspaces
+      - name: Sanitize plan
         if: steps.plan.outputs.exitcode == '2'
         env:
-          PLAN_EXIT: ${{ steps.plan.outputs.exitcode }}
-          PLAN_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          PLAN_BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
         run: |
           trap 'rm -f "$RUNNER_TEMP/infrastructure-plan.json"' EXIT
           terraform show -json tfplan > "$RUNNER_TEMP/infrastructure-plan.json"
-          node ../policy-tools/tools/plan-image.mjs "$RUNNER_TEMP/infrastructure-plan.json" ../plan-images-infrastructure infrastructure "$PLAN_EXIT"
+          node ../policy-tools/tools/plan-report.mjs "$RUNNER_TEMP/infrastructure-plan.json" ../plan-sanitized infrastructure 2
         working-directory: infrastructure
 
-      - name: Upload infrastructure plan image
+      - name: Upload sanitized plan
         if: steps.plan.outputs.exitcode == '2'
+        uses: actions/upload-artifact@v7
+        with:
+          name: terraform-plan-sanitized-infrastructure-${{ matrix.workspace }}
+          path: plan-sanitized/plan.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload Terraform plan
+        if: steps.plan.outputs.exitcode == 2 && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: tfplan-infrastructure-${{ matrix.workspace }}
+          path: infrastructure/tfplan
+
+  # Keeps the name the required check, the plan comment and the infrastructure policy look for
+  infrastructure-terraform-plan:
+    needs: [infrastructure-workspaces, infrastructure-plan]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    outputs:
+      exitcode: ${{ steps.result.outputs.exitcode }}
+      changed_workspaces: ${{ steps.result.outputs.changed_workspaces }}
+      HAS_DOCKER_COMPOSE: ${{ steps.compose.outputs.HAS_DOCKER_COMPOSE }}
+    steps:
+      - name: fail if a workspace plan failed
+        if: needs.infrastructure-workspaces.result != 'success' || needs.infrastructure-plan.result != 'success'
+        run: exit 1
+
+      - name: Download plan results
+        uses: actions/download-artifact@v8
+        with:
+          pattern: plan-result-infrastructure-*
+          path: plan-results
+          merge-multiple: true
+
+      - name: Collect workspace plans
+        id: result
+        env:
+          WORKSPACES: ${{ needs.infrastructure-workspaces.outputs.workspaces }}
+        run: |
+          jq -s '.' plan-results/*.json > results.json
+          if [ "$(jq length results.json)" -ne "$(jq length <<< "$WORKSPACES")" ]; then
+            echo "::error::Expected a plan result for each of $WORKSPACES"
+            exit 1
+          fi
+          changed="$(jq -c '[.[] | select(.exitcode == 2) | .workspace] | sort' results.json)"
+          echo "changed_workspaces=$changed" >> "$GITHUB_OUTPUT"
+          if [ "$changed" = "[]" ]; then
+            echo "exitcode=0" >> "$GITHUB_OUTPUT"
+          else
+            echo "exitcode=2" >> "$GITHUB_OUTPUT"
+            echo "Workspaces with changes: $changed"
+          fi
+
+      - name: No Terraform changes
+        if: steps.result.outputs.exitcode == '0'
+        run: echo No changes
+
+      - name: Terraform changes detected
+        if: steps.result.outputs.exitcode == '2'
+        run: echo Changed plan requires production approval
+
+      - name: Checkout trusted plan reporting tools
+        if: steps.result.outputs.exitcode == '2'
+        uses: actions/checkout@v7
+        with:
+          repository: mahn-ke/.github
+          ref: main
+          path: policy-tools
+          persist-credentials: false
+
+      - name: Download sanitized plans
+        if: steps.result.outputs.exitcode == '2'
+        uses: actions/download-artifact@v8
+        with:
+          pattern: terraform-plan-sanitized-infrastructure-*
+          path: plan-sanitized
+
+      - name: Render infrastructure plan image
+        if: steps.result.outputs.exitcode == '2'
+        env:
+          PLAN_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PLAN_BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+        run: |
+          node policy-tools/tools/merge-plans.mjs "$RUNNER_TEMP/infrastructure-plan.json" plan-sanitized/*/plan.json
+          node policy-tools/tools/plan-image.mjs "$RUNNER_TEMP/infrastructure-plan.json" plan-images-infrastructure infrastructure 2
+
+      - name: Upload infrastructure plan image
+        if: steps.result.outputs.exitcode == '2'
         uses: actions/upload-artifact@v7
         with:
           name: terraform-plan-image-infrastructure
@@ -278,32 +438,29 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      - name: Upload Terraform plan
-        if: steps.plan.outputs.exitcode == 2 && github.event_name != 'pull_request'
-        uses: actions/upload-artifact@v7
-        with:
-          name: tfplan-infrastructure
-          path: infrastructure/tfplan
-
-      - name: Check for docker-compose.yml
-        id: check-docker-compose
-        run: |
-          if [ ! -f "docker-compose.yml" ]; then
-            echo "HAS_DOCKER_COMPOSE=false" >> $GITHUB_OUTPUT
-            exit 0
-          fi
-          echo "HAS_DOCKER_COMPOSE=true" >> $GITHUB_OUTPUT
+      # Last, so the deploy job is skipped (not failed) when a plan failed, as before workspaces
+      - name: Pass on the docker-compose.yml check
+        id: compose
+        env:
+          HAS_DOCKER_COMPOSE: ${{ needs.infrastructure-workspaces.outputs.HAS_DOCKER_COMPOSE }}
+        run: echo "HAS_DOCKER_COMPOSE=$HAS_DOCKER_COMPOSE" >> "$GITHUB_OUTPUT"
 
   infrastructure-terraform-apply:
+    name: infrastructure-terraform-apply (${{ matrix.workspace }})
     concurrency:
-      group: ${{ github.repository }}-infrastructure-state
+      group: ${{ github.repository }}-infrastructure-state${{ matrix.workspace != 'default' && format('-{0}', matrix.workspace) || '' }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
     env:
       PGDATABASE: ${{ needs.prepare-postgres.outputs.DATABASE_NAME }}-infrastructure
+      WORKSPACE: ${{ matrix.workspace }}
     environment: production
-    needs: [build, prepare-postgres, infrastructure-terraform-plan]
+    needs: [build, prepare-postgres, infrastructure-workspaces, infrastructure-terraform-plan]
     if: needs.infrastructure-terraform-plan.outputs.exitcode == 2 && github.event_name != 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        workspace: ${{ fromJSON(needs.infrastructure-terraform-plan.outputs.changed_workspaces) }}
     steps:
       - name: Expose GitHub environment as shell variables
         env:
@@ -327,7 +484,7 @@ jobs:
         # The pg state backend intermittently drops connections while many deploys run at once
         run: |
           for attempt in 1 2 3 4; do
-            terraform init -upgrade -input=false && exit 0
+            terraform init -upgrade -input=false && terraform workspace select "$WORKSPACE" && exit 0
             [ "$attempt" -lt 4 ] && { echo "::warning::terraform init failed (attempt $attempt); retrying"; sleep $((attempt * 20)); }
           done
           exit 1
@@ -336,14 +493,14 @@ jobs:
       - name: Download Terraform plan
         uses: actions/download-artifact@v8
         with:
-          name: tfplan-infrastructure
+          name: tfplan-infrastructure-${{ matrix.workspace }}
           path: infrastructure
 
       - run: terraform apply -input=false -auto-approve tfplan
         working-directory: infrastructure
 
       - name: Publish protected generated configuration PR
-        if: github.repository == 'mahn-ke/repos' && github.ref == 'refs/heads/main' && hashFiles('tools/generated-config-delivery.mjs') != ''
+        if: github.repository == 'mahn-ke/repos' && github.ref == 'refs/heads/main' && matrix.workspace == needs.infrastructure-workspaces.outputs.generated_config_workspace && hashFiles('tools/generated-config-delivery.mjs') != ''
         run: node tools/generated-config-delivery.mjs publish
         env:
           GH_TOKEN: ${{ secrets.TF_VAR_GITHUB_PAT }}
@@ -488,18 +645,25 @@ jobs:
       - name: terraform plan
         id: plan
         continue-on-error: true
-        run: | 
+        run: |
           set +e
-          # Exit code 1 includes transient backend/provider connection errors; 0 and 2 are final
+          log="$RUNNER_TEMP/terraform-plan.log"
+          trap 'rm -f "$log"' EXIT
           for attempt in 1 2 3; do
-            terraform plan -input=false -lock-timeout=5m --out=tfplan --detailed-exitcode
-            plan_exit=$?
+            terraform plan -input=false -lock-timeout=5m --out=tfplan --detailed-exitcode 2>&1 | tee "$log"
+            plan_exit=${PIPESTATUS[0]}
             [ "$plan_exit" -ne 1 ] || [ "$attempt" -eq 3 ] && break
-            echo "::warning::terraform plan failed (attempt $attempt); retrying"
+            # Retry only connection errors; see infrastructure-plan
+            if grep -qiE 'rate limit' "$log" || ! grep -qiE "$TRANSIENT_ERRORS" "$log"; then
+              break
+            fi
+            echo "::warning::terraform plan failed on a connection error (attempt $attempt); retrying"
             sleep $((attempt * 30))
           done
           echo "exitcode=$plan_exit" >> "$GITHUB_OUTPUT"
           exit "$plan_exit"
+        env:
+          TRANSIENT_ERRORS: 'connection reset|connection refused|broken pipe|i/o timeout|unexpected EOF|TLS handshake timeout|server closed the connection|no such host|context deadline exceeded|50[234] (Bad Gateway|Service Unavailable|Gateway Timeout)'
         working-directory: service
 
       - name: Check if Terraform apply is required
