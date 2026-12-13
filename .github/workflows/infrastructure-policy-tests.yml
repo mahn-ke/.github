@@ -2,9 +2,9 @@ name: Test infrastructure policy helpers
 
 on:
   push:
-    paths: ['tools/*.mjs', '.github/workflows/infrastructure-policy-tests.yml', '.github/workflows/template-deploy.yml']
+    paths: ['tools/*.mjs', 'tools/*OrphanedServices.ps1', '.github/workflows/infrastructure-policy-tests.yml', '.github/workflows/template-deploy.yml']
   pull_request:
-    paths: ['tools/*.mjs', '.github/workflows/infrastructure-policy-tests.yml', '.github/workflows/template-deploy.yml']
+    paths: ['tools/*.mjs', 'tools/*OrphanedServices.ps1', '.github/workflows/infrastructure-policy-tests.yml', '.github/workflows/template-deploy.yml']
   workflow_dispatch:
 
 permissions:
@@ -42,3 +42,11 @@ jobs:
         with:
           node-version: 24
       - run: TEST_PONTO=true node --test tools/render-plan.test.mjs
+
+  remove-orphaned-services:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test Remove-OrphanedServices.ps1 against a fake host
+        shell: pwsh
+        run: ./tools/Test-RemoveOrphanedServices.ps1
