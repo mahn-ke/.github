@@ -307,13 +307,14 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/plan-result"
           jq -n --arg workspace "$WORKSPACE" --argjson exitcode "$PLAN_EXIT" '{workspace: $workspace, exitcode: $exitcode}' \
-            > "$RUNNER_TEMP/plan-result/$WORKSPACE.json"
+            > "$RUNNER_TEMP/plan-result/plan-result-$WORKSPACE.json"
 
       - name: Upload plan result
         uses: actions/upload-artifact@v7
         with:
           name: plan-result-infrastructure-${{ matrix.workspace }}
-          path: ${{ runner.temp }}/plan-result/${{ matrix.workspace }}.json
+          # Prefixed: upload-artifact skips hidden files, and a workspace may start with a dot (.github)
+          path: ${{ runner.temp }}/plan-result/plan-result-${{ matrix.workspace }}.json
           retention-days: 7
 
       - name: Checkout trusted plan reporting tools
