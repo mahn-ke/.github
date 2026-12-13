@@ -424,7 +424,12 @@ jobs:
           PLAN_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           PLAN_BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
         run: |
-          node policy-tools/tools/merge-plans.mjs "$RUNNER_TEMP/infrastructure-plan.json" plan-sanitized/*/plan.json
+          # download-artifact puts a lone match straight into plan-sanitized/, several into one folder each
+          shopt -s nullglob
+          plans=(plan-sanitized/*/plan.json)
+          [ -f plan-sanitized/plan.json ] && plans+=(plan-sanitized/plan.json)
+          if [ "${#plans[@]}" -eq 0 ]; then echo "::error::No sanitized plan downloaded"; exit 1; fi
+          node policy-tools/tools/merge-plans.mjs "$RUNNER_TEMP/infrastructure-plan.json" "${plans[@]}"
           node policy-tools/tools/plan-image.mjs "$RUNNER_TEMP/infrastructure-plan.json" plan-images-infrastructure infrastructure 2
 
       - name: Upload infrastructure plan image
