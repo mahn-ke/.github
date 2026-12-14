@@ -148,16 +148,22 @@ jobs:
           Write-Host "Volumes to backup:`n$($volumes -join "`n")"
           Write-Host "Mounts to backup:`n$($mounts -join "`n")"
 
+          # A volume is mounted at /<name> in the restic container. Names of directories the
+          # container itself needs (e.g. a volume called "etc" hiding /etc, which breaks
+          # resolv.conf) or of the repository mount go under /volumes/<name> instead.
+          # Other names keep /<name> so existing snapshot series keep their paths.
+          $reservedNames = @('bin', 'dev', 'etc', 'lib', 'lib64', 'proc', 'repo', 'root', 'run', 'sbin', 'sys', 'tmp', 'usr', 'var', 'volumes')
           foreach ($volume in $volumes) {
-            Write-Host "Backing up volume '$volume' directly using restic container"
+            $mountPoint = if ($reservedNames -contains $volume) { "/volumes/$volume" } else { "/$volume" }
+            Write-Host "Backing up volume '$volume' at '$mountPoint' directly using restic container"
             docker run `
               --rm `
               -e RESTIC_PASSWORD="$($env:RESTIC_PASSWORD)" `
               -e RESTIC_REPOSITORY="/repo" `
               -v "$($env:RESTIC_ROOT)/$($env:PROJECT_NAME):/repo" `
-              -v "$($env:PROJECT_NAME)_$($volume):/$($volume):ro" `
+              -v "$($env:PROJECT_NAME)_$($volume):$($mountPoint):ro" `
               restic/restic `
-              backup /$($volume) --skip-if-unchanged --host "$($env:COMPUTERNAME)" --tag $($env:INPUT_TAGS)
+              backup $mountPoint --skip-if-unchanged --host "$($env:COMPUTERNAME)" --tag $($env:INPUT_TAGS)
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
