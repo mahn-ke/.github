@@ -12,6 +12,11 @@ server {
     listen 80;
     server_name <%= $fqdn %>;
 
+    # Meta's crawlers (meta-webindexer froze the Docker VM on 2026-12-17 via wger's API)
+    if ($http_user_agent ~* "facebookexternalhit|facebookcatalog|Facebookbot|meta-webindexer|meta-externalagent|meta-externalfetcher|meta-externalads") {
+        return 444;
+    }
+
     location / {
         return 301 https://$host$request_uri;
     }

@@ -24,6 +24,11 @@ server {
     listen [::]:80;
     server_name <%= $fqdn %>;
 
+    # Meta's crawlers (meta-webindexer froze the Docker VM on 2026-12-17 via wger's API)
+    if ($http_user_agent ~* "facebookexternalhit|facebookcatalog|Facebookbot|meta-webindexer|meta-externalagent|meta-externalfetcher|meta-externalads") {
+        return 444;
+    }
+
     # Prevent nginx HTTP Server Detection
     server_tokens off;
 
@@ -41,6 +46,11 @@ server {
     listen 443      ssl http2;
     listen [::]:443 ssl http2;
     server_name <%= $fqdn %>;
+
+    # Meta's crawlers (meta-webindexer froze the Docker VM on 2026-12-17 via wger's API)
+    if ($http_user_agent ~* "facebookexternalhit|facebookcatalog|Facebookbot|meta-webindexer|meta-externalagent|meta-externalfetcher|meta-externalads") {
+        return 444;
+    }
 
     ssl_session_timeout 1d;
     ssl_session_cache shared:MozSSL:10m;  # about 40000 sessions
