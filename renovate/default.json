@@ -27,6 +27,21 @@
       "matchUpdateTypes": ["major"],
       "automerge": false,
       "labels": []
+    },
+    {
+      "description": "CVE-2026-143945: Node 26.15.0 and older are vulnerable; stay on 24 until a fixed 26 release exists, skip the non-LTS 25 line",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["node"],
+      "allowedVersions": "!/^26\\.(\\d|1[0-4])\\.|^26\\.15\\.0(-|$)|^25\\./",
+      "dependencyDashboardApproval": false
+    },
+    {
+      "description": "Node major updates need a review before merging",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["node"],
+      "matchUpdateTypes": ["major"],
+      "automerge": false,
+      "labels": []
     }
   ],
   "postUpgradeTasks": {
