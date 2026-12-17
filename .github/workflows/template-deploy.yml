@@ -145,8 +145,13 @@ jobs:
   # A repository may split its infrastructure state into workspaces (mahn-ke/repos: one per service).
   # tools/terraform-workspaces.mjs in that repository picks the workspaces a change has to plan;
   # every other repository plans its default workspace only.
+  # With access to the state backend it also plans workspaces of removed services that still have
+  # state, so a removal is not lost when the run that removed the service fails.
   infrastructure-workspaces:
+    needs: [prepare-postgres]
     runs-on: ubuntu-latest
+    env:
+      PGDATABASE: ${{ needs.prepare-postgres.outputs.DATABASE_NAME }}-infrastructure
     outputs:
       workspaces: ${{ steps.workspaces.outputs.workspaces }}
       generated_config_workspace: ${{ steps.workspaces.outputs.generated_config_workspace }}
@@ -154,6 +159,15 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Expose GitHub environment as shell variables
+        if: hashFiles('tools/terraform-workspaces.mjs') != ''
+        env:
+          SECRETS_CONTEXT: ${{ toJson(secrets) }}
+        run: |
+          EOF=$(dd if=/dev/urandom bs=15 count=1 status=none | base64)
+          to_envs() { jq -r "to_entries[] | \"\(.key)<<$EOF\n\(.value)\n$EOF\n\""; }
+          echo "$SECRETS_CONTEXT" | to_envs >> $GITHUB_ENV
 
       - name: Set up Terraform
         if: hashFiles('tools/terraform-workspaces.mjs') != ''
