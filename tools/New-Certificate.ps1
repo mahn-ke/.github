@@ -31,6 +31,21 @@ Pop-Location
 Write-Output "WACS process completed with exit code: $($process.ExitCode)"
 
 if ($process.ExitCode -ne 0) {
+    # Stopping here leaves the site on the HTTP-only NGINX config that Deploy.ps1 has just applied.
+    # A failed renewal is no reason for that while the current certificate is still good.
+    $hostName = "$domainPrefix.by.vincent.mahn.ke"
+    $minimumDays = 14
+    $certificate = $null
+    try {
+        $certificate = [System.Security.Cryptography.X509Certificates.X509Certificate2]::CreateFromPemFile(
+            (Join-Path $certsPath "$hostName-chain.pem"), (Join-Path $certsPath "$hostName-key.pem"))
+    } catch {
+        Write-Output "No usable certificate for ${hostName}: $($_.Exception.Message)"
+    }
+    if ($certificate -and $certificate.MatchesHostname($hostName) -and $certificate.NotBefore -le (Get-Date) -and $certificate.NotAfter -gt (Get-Date).AddDays($minimumDays)) {
+        Write-Output "::warning::Certificate renewal failed for $hostName; keeping the current certificate, valid until $($certificate.NotAfter.ToString('yyyy-MM-dd')). Deploys fail once it has less than $minimumDays days left."
+        exit 0
+    }
     Write-Error "Certificate renewal failed for $domainPrefix."
 } else {
     Write-Host "Certificate successfully renewed for $domainPrefix in $certsPath."
